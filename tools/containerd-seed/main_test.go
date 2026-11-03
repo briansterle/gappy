@@ -541,6 +541,48 @@ func TestRefusesUnknownDatabaseVersion(t *testing.T) {
 	}
 }
 
+func TestSeedsVersion3DatabaseWithoutMigrating(t *testing.T) {
+	s, _ := fullStore(t)
+	cache := newCache(t)
+	path := filepath.Join(cache, metadataDirName, metaDBName)
+
+	setVersion := func(varint byte) {
+		t.Helper()
+		bdb, err := bolt.Open(path, 0o644, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bdb.Close()
+		if err := bdb.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte("v1")).Put([]byte("version"), []byte{varint})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setVersion(6) // varint 3
+
+	rep := mustSeed(t, s.dir, cache, options{})
+	if rep.added != 2 {
+		t.Fatalf("report: %+v", rep)
+	}
+
+	bdb, err := bolt.Open(path, 0o644, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version []byte
+	if err := bdb.View(func(tx *bolt.Tx) error {
+		version = append(version, tx.Bucket([]byte("v1")).Get([]byte("version"))...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bdb.Close()
+	if len(version) != 1 || version[0] != 6 {
+		t.Fatalf("seeding changed the database version: %v", version)
+	}
+}
+
 func TestRefusesMissingDatabase(t *testing.T) {
 	s, _ := fullStore(t)
 	cache := t.TempDir()

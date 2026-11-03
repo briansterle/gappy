@@ -42,10 +42,12 @@ const (
 	contentDirName  = "io.containerd.content.v1.content"
 	metadataDirName = "io.containerd.metadata.v1.bolt"
 	metaDBName      = "meta.db"
-
-	// The meta.db minor version this tool writes.
-	supportedDBVersion = 4
 )
+
+// supportedDBVersions lists the meta.db versions this tool can write to. Version
+// 3 is containerd 1.x and version 4 is 2.x. Both store blobs and images the same
+// way, and seeding leaves the version as it found it.
+var supportedDBVersions = map[int64]bool{3: true, 4: true}
 
 // dbLockTimeout bounds the wait for meta.db, which containerd holds while running.
 var dbLockTimeout = 2 * time.Second
@@ -414,8 +416,8 @@ func openDB(path string) (*bolt.DB, error) {
 			return fmt.Errorf("%s has no v1 schema", path)
 		}
 		version, _ := binary.Varint(v1.Get([]byte("version")))
-		if version != supportedDBVersion {
-			return fmt.Errorf("%s has database version %d, and this tool supports %d", path, version, supportedDBVersion)
+		if !supportedDBVersions[version] {
+			return fmt.Errorf("%s has database version %d, and this tool supports 3 and 4", path, version)
 		}
 		return nil
 	})
