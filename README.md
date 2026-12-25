@@ -411,9 +411,9 @@ again. Images pinned by digest need no request at all.
 
 ```bash
 gappy version    # or: gappy -v
-# gappy v1.5.0
-#   commit:  44e7668
-#   built:   2026-12-25T22:11:41Z
+# gappy v1.5.1
+#   commit:  db2d4ac
+#   built:   2026-12-25T22:13:54Z
 #   go:      go1.27.5
 #   os/arch: linux/amd64
 ```
