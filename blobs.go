@@ -517,37 +517,33 @@ func updateIndex(storeDir string, fn func([]v1.Descriptor) ([]v1.Descriptor, err
 // which is what a gappy rmi in another process does to ones it sees no use for.
 var errBlobsGone = errors.New("another process removed blobs of this image")
 
-// commitTries is how often to put back blobs lost that way.
+// commitTries is how often pack fetches blobs lost that way again.
 const commitTries = 3
 
 // addToStore brings blobs from srcDir into dstDir and then applies fn to its
 // index.
 func addToStore(srcDir, dstDir string, blobs blobMap, fn func([]v1.Descriptor) []v1.Descriptor) error {
-	lacking := func() (todo []copyJob) {
+	copyLacking := func() error {
+		var todo []copyJob
 		for h, size := range blobs {
 			dst := blobPath(dstDir, h)
 			if fi, err := os.Stat(dst); err != nil || fi.Size() != size {
 				todo = append(todo, copyJob{blobPath(srcDir, h), dst})
 			}
 		}
-		return todo
+		return copyAll(srcDir, dstDir, todo)
 	}
-	var err error
-	for range commitTries {
-		if err = copyAll(srcDir, dstDir, lacking()); err != nil {
-			return err
-		}
-		err = updateIndex(dstDir, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
-			if len(lacking()) > 0 {
-				return nil, errBlobsGone
-			}
-			return fn(descs), nil
-		})
-		if !errors.Is(err, errBlobsGone) {
-			return err
-		}
+	if err := copyLacking(); err != nil {
+		return err
 	}
-	return err
+	return updateIndex(dstDir, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
+		// Usually there is nothing left to do. If a gc took some of the blobs in
+		// the meantime, they go back while the lock keeps the next one out.
+		if err := copyLacking(); err != nil {
+			return nil, err
+		}
+		return fn(descs), nil
+	})
 }
 
 const ociLayoutJSON = "{\"imageLayoutVersion\":\"1.0.0\"}\n"
