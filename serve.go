@@ -366,7 +366,9 @@ func cmdServe(storePath string) {
 		log.Printf("shutting down")
 		grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		server.Shutdown(grace)
+		if server.Shutdown(grace) != nil {
+			server.Close() // cut off whoever is still transferring
+		}
 		reg.close()
 	}()
 

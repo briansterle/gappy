@@ -24,7 +24,6 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
 // --- registry --------------------------------------------------------------
@@ -301,8 +300,8 @@ func (s *storeRegistry) getManifest(w http.ResponseWriter, r *http.Request, repo
 		return unknown // a config or layer, not a manifest
 	}
 	mt := d.MediaType
-	if mt == "" {
-		mt = doc.mediaType()
+	if !isManifestType(mt) {
+		mt = manifestType(doc, string(mt))
 	}
 
 	w.Header().Set("Content-Type", string(mt))
@@ -358,10 +357,7 @@ func (s *storeRegistry) putManifest(w http.ResponseWriter, r *http.Request, repo
 		}
 	}
 	if !byDigest {
-		mt := types.MediaType(r.Header.Get("Content-Type"))
-		if mt == "" {
-			mt = doc.mediaType()
-		}
+		mt := manifestType(doc, r.Header.Get("Content-Type"))
 		if err := s.tag(repo, ref, v1.Descriptor{MediaType: mt, Size: size, Digest: digest}); err != nil {
 			return fmt.Errorf("save %s:%s: %w", repo, ref, err)
 		}
@@ -378,12 +374,15 @@ func (s *storeRegistry) putManifest(w http.ResponseWriter, r *http.Request, repo
 // replaced, however its ref is spelled.
 func (s *storeRegistry) tag(repo, tag string, d v1.Descriptor) error {
 	d.Annotations = map[string]string{refAnnotationKey: repo + ":" + tag}
-	return updateIndex(s.dir, func(descs []v1.Descriptor) []v1.Descriptor {
+	return updateIndex(s.dir, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
+		if !readTree(s.dir, d).complete() {
+			return nil, errBlobsGone
+		}
 		descs = slices.DeleteFunc(descs, func(old v1.Descriptor) bool {
 			r, t, err := splitStoreRef(old.Annotations[refAnnotationKey])
 			return err == nil && r == repo && t == tag
 		})
-		return append(descs, d)
+		return append(descs, d), nil
 	})
 }
 
@@ -450,6 +449,13 @@ func (s *storeRegistry) startUpload(w http.ResponseWriter, r *http.Request, repo
 		}
 	}
 
+	whole := r.URL.Query().Get("digest") != ""
+	if whole {
+		if _, err := uploadDigest(r); err != nil {
+			return err
+		}
+	}
+
 	dir := filepath.Join(s.dir, "blobs", "sha256")
 	if err := perm.mkdirAll(dir); err != nil {
 		return err
@@ -464,8 +470,10 @@ func (s *storeRegistry) startUpload(w http.ResponseWriter, r *http.Request, repo
 	s.uploads[id] = u
 	s.upMu.Unlock()
 
-	if r.URL.Query().Get("digest") != "" {
-		return s.finishUpload(w, r, repo, id, u) // the whole blob in one request
+	if whole {
+		// The client never learns the id, so it can't pick this up again.
+		defer s.drop(id, u)
+		return s.finishUpload(w, r, repo, id, u)
 	}
 	uploadStatus(w, repo, id, 0)
 	w.WriteHeader(http.StatusAccepted)
@@ -534,10 +542,19 @@ func (u *upload) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// uploadDigest reads the digest that ends an upload.
+func uploadDigest(r *http.Request) (v1.Hash, error) {
+	h, err := v1.NewHash(r.URL.Query().Get("digest"))
+	if err != nil || h.Algorithm != "sha256" {
+		return h, &regError{http.StatusBadRequest, "DIGEST_INVALID", "need a sha256 digest"}
+	}
+	return h, nil
+}
+
 func (s *storeRegistry) finishUpload(w http.ResponseWriter, r *http.Request, repo, id string, u *upload) error {
-	want, err := v1.NewHash(r.URL.Query().Get("digest"))
-	if err != nil || want.Algorithm != "sha256" {
-		return &regError{http.StatusBadRequest, "DIGEST_INVALID", "need a sha256 digest"}
+	want, err := uploadDigest(r)
+	if err != nil {
+		return err
 	}
 
 	u.mu.Lock()
@@ -601,6 +618,7 @@ func (s *storeRegistry) close() {
 	s.upMu.Lock()
 	defer s.upMu.Unlock()
 	for _, u := range s.uploads {
+		u.f.Close()
 		os.Remove(u.f.Name())
 	}
 }

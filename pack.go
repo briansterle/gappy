@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -588,7 +589,7 @@ type packer struct {
 	// refs is index.json as of the last commit, by ref name.
 	mu      sync.Mutex
 	refs    map[string]v1.Hash
-	pending []v1.Descriptor
+	pending []*commitItem
 
 	commitMu sync.Mutex
 }
@@ -607,7 +608,11 @@ func newPacker(storeDir string) (*packer, error) {
 	}
 
 	slots := jobs * requestsPerJob
-	puller, err := remote.NewPuller(makeRemoteAuthOption(), remote.WithJobs(slots))
+	// Generous, because a caching proxy may fetch a whole layer before it
+	// answers.
+	tr := remote.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 10 * time.Minute
+	puller, err := remote.NewPuller(makeRemoteAuthOption(), remote.WithJobs(slots), remote.WithTransport(tr))
 	if err != nil {
 		return nil, err
 	}
@@ -637,20 +642,29 @@ func (p *packer) pack(ctx context.Context, source, rewrite string) error {
 	indexed := p.refs[rewrite] == d.Digest
 	p.mu.Unlock()
 
-	if readTree(p.store, d).complete() {
-		if indexed {
-			log.Printf("up-to-date, skipping %s (%s)", rewrite, d.Digest)
-			return nil
-		}
-	} else {
+	complete := readTree(p.store, d).complete()
+	if complete && indexed {
+		log.Printf("up-to-date, skipping %s (%s)", rewrite, d.Digest)
+		return nil
+	}
+	if !complete {
 		log.Printf("pulling %s", source)
-		if err := p.pullManifest(ctx, ref.Context(), d, raw); err != nil {
-			return err
-		}
 	}
 
-	d.Annotations = map[string]string{refAnnotationKey: rewrite}
-	if err := p.commit(d); err != nil {
+	tagged := d
+	tagged.Annotations = map[string]string{refAnnotationKey: rewrite}
+	for range commitTries {
+		if !complete {
+			if err := p.pullManifest(ctx, ref.Context(), d, raw); err != nil {
+				return err
+			}
+		}
+		if err = p.commit(tagged); !errors.Is(err, errBlobsGone) {
+			break
+		}
+		complete = false
+	}
+	if err != nil {
 		return fmt.Errorf("update index.json: %w", err)
 	}
 	log.Printf("saved %s", rewrite)
@@ -667,7 +681,7 @@ func (p *packer) resolve(ctx context.Context, ref name.Reference, rewrite string
 			return d, nil, err
 		}
 		if raw, err := readManifestBlob(p.store, h.Hex); err == nil {
-			if d, err := describeManifest(raw, ""); err == nil {
+			if d, err := describeManifest(raw, ""); err == nil && readTree(p.store, d).complete() {
 				return d, raw, nil
 			}
 		}
@@ -708,19 +722,12 @@ func describeManifest(raw []byte, fallback types.MediaType) (v1.Descriptor, erro
 	if doc.SchemaVersion == 1 {
 		return v1.Descriptor{}, errors.New("schema 1 images are not supported")
 	}
-	mt := doc.MediaType
-	if mt == "" && isManifestType(fallback) {
-		mt = fallback
-	}
-	if mt == "" {
-		mt = doc.mediaType()
-	}
 	h, n, err := v1.SHA256(bytes.NewReader(raw))
-	return v1.Descriptor{MediaType: mt, Size: n, Digest: h}, err
+	return v1.Descriptor{MediaType: manifestType(doc, string(fallback)), Size: n, Digest: h}, err
 }
 
 func (p *packer) getManifest(ctx context.Context, ref name.Reference) (raw []byte, mt types.MediaType, err error) {
-	err = retry(func() error {
+	err = retry(ctx, func() error {
 		return p.limited(func() error {
 			desc, err := p.puller.Get(ctx, ref) // checks the digest
 			if err != nil {
@@ -773,31 +780,33 @@ func (p *packer) pullManifest(ctx context.Context, repo name.Repository, d v1.De
 	return writeAtomic(blobPath(p.store, d.Digest.Hex), bytes.NewReader(raw), nil)
 }
 
-// pullBlob fetches one config or layer unless the store has it.
+// pullBlob fetches one config or layer unless the store has it. Images that
+// need the same one share a download.
 func (p *packer) pullBlob(ctx context.Context, repo name.Repository, d v1.Descriptor) error {
-	for {
+	fetch := func() error {
 		if hasBlob(p.store, d) {
 			return nil
 		}
-		mine := false
-		_, err, _ := p.flight.Do(d.Digest.Hex, func() (any, error) {
-			mine = true
-			if hasBlob(p.store, d) {
-				return nil, nil
-			}
-			return nil, retry(func() error {
-				if err := ctx.Err(); err != nil {
-					return permanentError{err}
-				}
-				return p.limited(func() error { return p.downloadBlob(ctx, repo, d) })
-			})
+		return retry(ctx, func() error {
+			return p.limited(func() error { return p.downloadBlob(ctx, repo, d) })
 		})
-		// Someone else's failure may be down to their repo or their image
-		// being given up on, so try again from ours.
+	}
+	for range 2 {
+		mine := false
+		from, err, _ := p.flight.Do(d.Digest.Hex, func() (any, error) {
+			mine = true
+			return repo, fetch()
+		})
 		if err == nil || mine {
 			return err
 		}
+		// The download we joined failed. That goes for us too, unless it was
+		// from another repository or its image had been given up on.
+		if from == any(repo) && !errors.Is(err, context.Canceled) {
+			return err
+		}
 	}
+	return fetch()
 }
 
 func (p *packer) downloadBlob(ctx context.Context, repo name.Repository, d v1.Descriptor) error {
@@ -829,7 +838,7 @@ func (p *packer) downloadForeign(ctx context.Context, cancel context.CancelFunc,
 			if err != nil {
 				return err
 			}
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := makeHTTPClient().Do(req)
 			if err != nil {
 				return err
 			}
@@ -859,38 +868,57 @@ func (p *packer) saveBlob(r io.Reader, cancel context.CancelFunc, d v1.Descripto
 	})
 }
 
+// commitItem is one image waiting to go into index.json.
+type commitItem struct {
+	desc v1.Descriptor
+	done bool
+	err  error
+}
+
 // commit records d in index.json, replacing any entry with the same ref name.
 // Images that finish while another commit is writing are written together by
-// the next one.
+// the next one. It returns errBlobsGone if the image is no longer complete.
 func (p *packer) commit(d v1.Descriptor) error {
+	item := &commitItem{desc: d}
 	p.mu.Lock()
-	p.pending = append(p.pending, d)
+	p.pending = append(p.pending, item)
 	p.mu.Unlock()
 
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
+	if item.done {
+		return item.err // another commit took ours along
+	}
 
 	p.mu.Lock()
 	batch := p.pending
 	p.pending = nil
 	p.mu.Unlock()
-	if len(batch) == 0 {
-		return nil // an earlier commit took ours along
-	}
 
-	err := updateIndex(p.store, func(descs []v1.Descriptor) []v1.Descriptor {
-		return putRefs(descs, batch)
+	err := updateIndex(p.store, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
+		var add []v1.Descriptor
+		for _, it := range batch {
+			if readTree(p.store, it.desc).complete() {
+				add = append(add, it.desc)
+			} else {
+				it.err = errBlobsGone
+			}
+		}
+		return putRefs(descs, add), nil
 	})
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err != nil {
-		p.pending = append(batch, p.pending...) // the next commit retries
-		return err
+	for _, it := range batch {
+		it.done = true
+		if err != nil {
+			it.err = err
+		}
+		if it.err == nil {
+			p.refs[it.desc.Annotations[refAnnotationKey]] = it.desc.Digest
+		}
 	}
-	for _, b := range batch {
-		p.refs[b.Annotations[refAnnotationKey]] = b.Digest
-	}
-	return nil
+	return item.err
 }
 
 // putRefs adds each of add to descs, dropping entries they replace.
@@ -993,7 +1021,7 @@ func packCharts(storeDir string, refs []ChartRef) (*packFailures, error) {
 			file := ref.Name + "-" + ref.Version + ".tgz"
 			src := strings.TrimSuffix(ref.RepoURL, "/") + "/" + file
 			err := addChart(storeDir, ref.RepoName, file, func(dst string) error {
-				return retry(func() error { return downloadChart(client, src, dst) })
+				return retry(context.Background(), func() error { return downloadChart(client, src, dst) })
 			})
 			if err != nil {
 				failures.add(ref.RepoName+"/"+file, err)

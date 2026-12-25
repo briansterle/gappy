@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -85,12 +88,18 @@ const fetchAttempts = 4
 var retryDelay = time.Second
 
 // retry runs fn until it works, up to fetchAttempts times. A refusal such as
-// 401 or 404 won't change, so it returns at once.
-func retry(fn func() error) error {
+// 401 or 404 won't change, so it returns at once, as it does when ctx ends.
+func retry(ctx context.Context, fn func() error) error {
 	var err error
 	for i := range fetchAttempts {
 		if i > 0 {
-			time.Sleep(retryDelay << (i - 1))
+			select {
+			case <-time.After(retryDelay << (i - 1)):
+			case <-ctx.Done():
+			}
+		}
+		if ctx.Err() != nil {
+			return errors.Join(ctx.Err(), err)
 		}
 		if err = fn(); err == nil || !worthRetrying(err) {
 			return err
@@ -124,16 +133,25 @@ const stallTimeout = 2 * time.Minute
 // stallReader cancels a transfer that stops making progress. A limit on the
 // whole transfer would cut off a large file on a slow link.
 type stallReader struct {
-	r     io.Reader
-	timer *time.Timer
+	r       io.Reader
+	timer   *time.Timer
+	stalled atomic.Bool
 }
 
 func newStallReader(r io.Reader, cancel context.CancelFunc) *stallReader {
-	return &stallReader{r: r, timer: time.AfterFunc(stallTimeout, cancel)}
+	s := &stallReader{r: r}
+	s.timer = time.AfterFunc(stallTimeout, func() {
+		s.stalled.Store(true)
+		cancel()
+	})
+	return s
 }
 
 func (s *stallReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
+	if err != nil && s.stalled.Load() {
+		return n, fmt.Errorf("no data for %s", stallTimeout)
+	}
 	s.timer.Reset(stallTimeout)
 	return n, err
 }
@@ -282,6 +300,19 @@ func (m manifestDoc) mediaType() types.MediaType {
 
 func isManifestType(mt types.MediaType) bool { return mt.IsIndex() || mt.IsImage() }
 
+// manifestType settles a manifest's media type from its content and the
+// Content-Type it came with. Clients do send that with parameters, or as plain
+// application/json.
+func manifestType(doc manifestDoc, contentType string) types.MediaType {
+	if isManifestType(doc.MediaType) {
+		return doc.MediaType
+	}
+	if mt, _, err := mime.ParseMediaType(contentType); err == nil && isManifestType(types.MediaType(mt)) {
+		return types.MediaType(mt)
+	}
+	return doc.mediaType()
+}
+
 // isForeign reports whether d is a layer registries aren't expected to hold,
 // such as a Windows base layer. Its absence isn't damage.
 func isForeign(d v1.Descriptor) bool { return len(d.URLs) > 0 || !d.MediaType.IsDistributable() }
@@ -348,10 +379,13 @@ func (t imageTree) complete() bool { return t.problem() == nil && len(t.absent) 
 // readTree walks everything desc reaches in storeDir.
 func readTree(storeDir string, desc v1.Descriptor) imageTree {
 	t := imageTree{desc: desc, blobs: make(blobMap)}
-	if desc.MediaType != "" && !isManifestType(desc.MediaType) {
-		t.leaf(storeDir, desc) // a bare blob, which the layout spec allows
-	} else {
-		t.err = t.walk(storeDir, desc, true)
+	t.err = t.walk(storeDir, desc, true)
+	if t.err != nil && desc.MediaType != "" && !isManifestType(desc.MediaType) {
+		// The layout spec allows an entry for a bare blob. Only one that
+		// doesn't read as a manifest is taken for that, since older versions
+		// recorded whatever type a client sent.
+		t = imageTree{desc: desc, blobs: make(blobMap)}
+		t.leaf(storeDir, desc)
 	}
 	return t
 }
@@ -425,22 +459,95 @@ func (t *imageTree) leaf(storeDir string, d v1.Descriptor) {
 
 // --- index updates ---------------------------------------------------------
 
-// indexMu serializes index.json updates within this process, for filesystems
-// where flockDir can't.
+// indexMu serializes store updates within this process, for filesystems that
+// have no locks.
 var indexMu sync.Mutex
 
-// updateIndex rewrites index.json as fn(current entries). It re-reads the file
-// under a lock, so concurrent writers don't drop each other's entries.
-func updateIndex(storeDir string, fn func([]v1.Descriptor) []v1.Descriptor) error {
+// lockFile is what gappy processes lock to take turns. It is a file of its own
+// because NFS can't lock a directory, and index.json is replaced on each write.
+const lockFile = ".gappy-lock"
+
+var lockWarning sync.Once
+
+// lockStore keeps other gappy processes from changing index.json or removing
+// blobs until unlock is called. If the filesystem has no locks, it says so and
+// goes ahead.
+func lockStore(storeDir string) (unlock func()) {
 	indexMu.Lock()
-	defer indexMu.Unlock()
-	defer flockDir(storeDir)()
+	path := filepath.Join(storeDir, lockFile)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, perm.file)
+	if err == nil {
+		perm.chmodFile(path)
+		err = flockFile(f)
+	}
+	if err != nil {
+		lockWarning.Do(func() {
+			log.Printf("warning: can't lock %s, so don't run two gappy commands on it at once: %v", storeDir, err)
+		})
+	}
+	return func() {
+		if f != nil {
+			f.Close()
+		}
+		indexMu.Unlock()
+	}
+}
+
+// updateIndex rewrites index.json as fn(current entries). It re-reads the file
+// under a lock, so concurrent writers don't drop each other's entries. If fn
+// fails, the index stays as it is.
+//
+// gc holds the same lock. Blobs that fn sees in the store are safe from it once
+// the entry that needs them is written.
+func updateIndex(storeDir string, fn func([]v1.Descriptor) ([]v1.Descriptor, error)) error {
+	defer lockStore(storeDir)()
 
 	idx, err := readStoreIndex(storeDir)
 	if err != nil {
 		return err
 	}
-	return writeStoreIndex(storeDir, fn(idx.Manifests))
+	descs, err := fn(idx.Manifests)
+	if err != nil {
+		return err
+	}
+	return writeStoreIndex(storeDir, descs)
+}
+
+// errBlobsGone means blobs vanished before their image was in index.json,
+// which is what a gappy rmi in another process does to ones it sees no use for.
+var errBlobsGone = errors.New("another process removed blobs of this image")
+
+// commitTries is how often to put back blobs lost that way.
+const commitTries = 3
+
+// addToStore brings blobs from srcDir into dstDir and then applies fn to its
+// index.
+func addToStore(srcDir, dstDir string, blobs blobMap, fn func([]v1.Descriptor) []v1.Descriptor) error {
+	lacking := func() (todo []copyJob) {
+		for h, size := range blobs {
+			dst := blobPath(dstDir, h)
+			if fi, err := os.Stat(dst); err != nil || fi.Size() != size {
+				todo = append(todo, copyJob{blobPath(srcDir, h), dst})
+			}
+		}
+		return todo
+	}
+	var err error
+	for range commitTries {
+		if err = copyAll(srcDir, dstDir, lacking()); err != nil {
+			return err
+		}
+		err = updateIndex(dstDir, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
+			if len(lacking()) > 0 {
+				return nil, errBlobsGone
+			}
+			return fn(descs), nil
+		})
+		if !errors.Is(err, errBlobsGone) {
+			return err
+		}
+	}
+	return err
 }
 
 const ociLayoutJSON = "{\"imageLayoutVersion\":\"1.0.0\"}\n"
@@ -451,9 +558,7 @@ func ensureStore(storeDir string) error {
 	if err := perm.mkdirAll(filepath.Join(storeDir, "blobs", "sha256")); err != nil {
 		return err
 	}
-	indexMu.Lock()
-	defer indexMu.Unlock()
-	defer flockDir(storeDir)()
+	defer lockStore(storeDir)()
 
 	if _, err := os.Stat(filepath.Join(storeDir, "oci-layout")); errors.Is(err, os.ErrNotExist) {
 		if err := writeStoreFile(filepath.Join(storeDir, "oci-layout"), []byte(ociLayoutJSON)); err != nil {

@@ -558,21 +558,20 @@ func cmdVerify(storeDir string) {
 // can be shared by several tags of the same image — in that case it asks for
 // the tag rather than guessing which entries to drop.
 func findImage(descs []v1.Descriptor, ref string) (int, error) {
-	byDigest := false
 	hash, err := v1.NewHash(ref)
-	if err == nil {
-		byDigest = true
-	}
+	byDigest := err == nil
 	var found []int
+	names := map[string]bool{}
 	for i, d := range descs {
 		if byDigest && d.Digest == hash || !byDigest && d.Annotations[refAnnotationKey] == ref {
 			found = append(found, i)
+			names[d.Annotations[refAnnotationKey]] = true
 		}
 	}
 	switch {
 	case len(found) == 0:
 		return 0, fmt.Errorf("no such image: %s", ref)
-	case len(found) > 1 && byDigest:
+	case len(names) > 1:
 		tags := make([]string, len(found))
 		for i, f := range found {
 			tags[i] = splitRef(descs[f])
@@ -587,20 +586,18 @@ func findImage(descs []v1.Descriptor, ref string) (int, error) {
 // entirely.
 func removeImage(storeDir, ref string) (v1.Descriptor, error) {
 	var removed v1.Descriptor
-	var findErr error
-	err := updateIndex(storeDir, func(descs []v1.Descriptor) []v1.Descriptor {
+	err := updateIndex(storeDir, func(descs []v1.Descriptor) ([]v1.Descriptor, error) {
 		i, err := findImage(descs, ref)
 		if err != nil {
-			findErr = err
-			return descs
+			return nil, err
 		}
 		removed = descs[i]
 		refName := removed.Annotations[refAnnotationKey]
 		return slices.DeleteFunc(descs, func(d v1.Descriptor) bool {
 			return d.Annotations[refAnnotationKey] == refName && (refName != "" || d.Digest == removed.Digest)
-		})
+		}), nil
 	})
-	return removed, errors.Join(findErr, err)
+	return removed, err
 }
 
 // cmdRmi removes an image (by ref name or digest) from the store, then
@@ -636,7 +633,12 @@ const leftoverAge = 24 * time.Hour
 // reachable from index.json, returning the bytes and blob count freed. It
 // deletes nothing when a manifest can't be read, because there is no telling
 // which blobs that image still needs.
+//
+// It holds the store lock throughout. An image being added at the same time
+// may lose blobs, but whoever adds it checks for that under the same lock.
 func gcOrphanedBlobs(storeDir string) (freed int64, removed int, err error) {
+	defer lockStore(storeDir)()
+
 	var unreadable []error
 	referenced, err := loadReferencedBlobs(storeDir, func(d v1.Descriptor, err error) {
 		unreadable = append(unreadable, fmt.Errorf("cannot tell which blobs %s needs: %w", splitRef(d), err))
@@ -838,6 +840,9 @@ func splitItems(storeDir string) ([]splitItem, error) {
 			broken = append(broken, fmt.Errorf("%s: %w", splitRef(t.desc), err))
 			continue
 		}
+		if len(t.absent) > 0 {
+			fmt.Printf("WARNING: %s has %d platform(s) that aren't in the store\n", splitRef(t.desc), len(t.absent))
+		}
 		items = append(items, splitItem{label: splitRef(t.desc), desc: &t.desc, blobs: t.blobs, total: t.size()})
 	}
 	if len(broken) > 0 {
@@ -874,7 +879,13 @@ next:
 }
 
 func cmdSplit(format, storeDir, outDir string) {
+	// The discs take the store's mode. They have to be writable even when the
+	// store is read-only.
 	useStore(storeDir)
+	perm.dir |= 0o700
+	perm.file |= 0o600
+	setUmask(perm.umask())
+
 	discSize, err := parseSplitSize(format)
 	if err != nil {
 		log.Fatalf("unknown disc format %q — use dvd, dvd9, bd25, bd50, bd100, or a size like 4.7GB", format)
@@ -959,18 +970,20 @@ func joinDiscs(outDir string, discDirs []string) error {
 		if err != nil {
 			return fmt.Errorf("read blobs from %s: %w", discDir, err)
 		}
-		var todo []copyJob
+		blobs := make(blobMap)
+		added := 0
 		for _, e := range entries {
 			if !isBlobName(e.Name()) {
 				continue
 			}
-			src, dst := blobPath(discDir, e.Name()), blobPath(outDir, e.Name())
-			if !sameSize(src, dst) {
-				todo = append(todo, copyJob{src, dst})
+			fi, err := e.Info()
+			if err != nil {
+				return err
 			}
-		}
-		if err := copyAll(discDir, outDir, todo); err != nil {
-			return fmt.Errorf("join: %w", err)
+			blobs[e.Name()] = fi.Size()
+			if have, err := os.Stat(blobPath(outDir, e.Name())); err != nil || have.Size() != fi.Size() {
+				added++
+			}
 		}
 		if err := mergeCharts(outDir, discDir, false, &st); err != nil {
 			return fmt.Errorf("join charts from %s: %w", discDir, err)
@@ -978,13 +991,13 @@ func joinDiscs(outDir string, discDirs []string) error {
 
 		// Record each disc as it completes, so an interrupted join keeps the
 		// discs it got through.
-		if err := updateIndex(outDir, func(descs []v1.Descriptor) []v1.Descriptor {
+		if err := addToStore(discDir, outDir, blobs, func(descs []v1.Descriptor) []v1.Descriptor {
 			out, _ := foldIndex(descs, idx.Manifests)
 			return out
 		}); err != nil {
-			return fmt.Errorf("write index.json: %w", err)
+			return fmt.Errorf("join %s: %w", discDir, err)
 		}
-		fmt.Printf("  %s  %d image(s)  +%d blob(s)\n", discDir, len(idx.Manifests), len(todo))
+		fmt.Printf("  %s  %d image(s)  +%d blob(s)\n", discDir, len(idx.Manifests), added)
 	}
 
 	idx, err := readStoreIndex(outDir)
@@ -1006,17 +1019,6 @@ func joinDiscs(outDir string, discDirs []string) error {
 		return fmt.Errorf("incomplete images in %s:\n%w", outDir, errors.Join(broken...))
 	}
 	return nil
-}
-
-// sameSize reports whether a and b both exist with the same size. For blobs,
-// which are named by digest, that means b needn't be copied again.
-func sameSize(a, b string) bool {
-	fa, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	fb, err := os.Stat(b)
-	return err == nil && fa.Size() == fb.Size()
 }
 
 // --- merge -----------------------------------------------------------------
@@ -1228,47 +1230,40 @@ func mergeStore(baseDir, incDir string, descs []v1.Descriptor, dryRun bool, st *
 		}
 	}
 
-	if err := mergeBlobs(baseDir, incDir, wanted, dryRun, st); err != nil {
-		return nil, err
-	}
+	countBlobs(baseDir, wanted, dryRun, st)
 	if err := mergeCharts(baseDir, incDir, dryRun, st); err != nil {
 		return nil, fmt.Errorf("charts: %w", err)
 	}
 	if dryRun || len(good) == 0 {
 		return out, nil
 	}
-	return out, updateIndex(baseDir, func(now []v1.Descriptor) []v1.Descriptor {
+	return out, addToStore(incDir, baseDir, wanted, func(now []v1.Descriptor) []v1.Descriptor {
 		out, _ = foldIndex(now, good)
 		return out
 	})
 }
 
-// mergeBlobs copies the blobs in wanted that the base store does not already
-// hold. Blobs are content-addressed, so a digest already present at the right
-// size is skipped.
-func mergeBlobs(baseDir, incDir string, wanted blobMap, dryRun bool, st *mergeStats) error {
-	var todo []copyJob
-	var bytes int64
+// countBlobs tallies which of the blobs in wanted the base store lacks. Blobs
+// are content-addressed, so a digest already there at the right size counts as
+// present.
+func countBlobs(baseDir string, wanted blobMap, dryRun bool, st *mergeStats) {
+	n, bytes := 0, int64(0)
 	for hex, size := range wanted {
-		dst := blobPath(baseDir, hex)
-		if fi, err := os.Stat(dst); st.planned[hex] || err == nil && fi.Size() == size {
+		if fi, err := os.Stat(blobPath(baseDir, hex)); st.planned[hex] || err == nil && fi.Size() == size {
 			st.blobsPresent++
 			continue
 		}
-		todo = append(todo, copyJob{blobPath(incDir, hex), dst})
+		n++
 		bytes += size
 		if dryRun {
 			st.planned[hex] = true
 		}
 	}
-	st.blobsAdded += len(todo)
+	st.blobsAdded += n
 	st.blobBytes += bytes
-
-	if len(todo) == 0 || dryRun {
-		return nil
+	if n > 0 && !dryRun {
+		fmt.Printf("    copying %d blob(s), %s\n", n, humanBytes(bytes))
 	}
-	fmt.Printf("    copying %d blob(s), %s\n", len(todo), humanBytes(bytes))
-	return copyAll(incDir, baseDir, todo)
 }
 
 // chartFile is one file under a store's helm/ directory.

@@ -543,7 +543,7 @@ func (b *blockReader) block(n int64) ([]byte, error) {
 		return data, nil
 	}
 	data := make([]byte, min(blockSize, b.size-n*blockSize))
-	err := retry(func() error {
+	err := retry(context.Background(), func() error {
 		got, err := b.r.ReadAt(data, n*blockSize)
 		if got == len(data) {
 			return nil

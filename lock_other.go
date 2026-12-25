@@ -2,4 +2,6 @@
 
 package main
 
-func flockDir(string) (unlock func()) { return func() {} }
+import "os"
+
+func flockFile(*os.File) error { return nil }

@@ -202,8 +202,8 @@ Reassemble after transport:
 gappy join merged-store /mnt/disc-001 /mnt/disc-002 /mnt/disc-003
 ```
 
-With a single drive, run `join` once per disc into the same store. Every blob is
-checked against its digest as it is copied.
+With a single drive, run `join` once per disc into the same store. Every blob
+copied off a disc is checked against its digest on the way.
 
 ### 6. Merge an incremental store
 
@@ -395,6 +395,10 @@ be chmod'ed by them, so those are reported grouped by owner:
 
 `gappy verify` counts unreadable blobs separately from corrupt ones, so a
 permissions problem doesn't read as a bad transfer.
+
+gappy processes take turns on a shared store with a lock file, `.gappy-lock`, so
+two people can `pack` or `merge` into it at once. An NFS mount needs working
+locks for that. Without them gappy warns, and it's one writer at a time.
 
 ## Skip-if-cached
 

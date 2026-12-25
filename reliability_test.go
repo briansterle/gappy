@@ -61,6 +61,8 @@ type upstream struct {
 	mu   sync.Mutex
 	reqs []string
 	fail func(r *http.Request) bool
+	// before runs ahead of each request, without holding mu.
+	before func(r *http.Request)
 }
 
 func newUpstream(t *testing.T) *upstream {
@@ -68,6 +70,9 @@ func newUpstream(t *testing.T) *upstream {
 	u := &upstream{}
 	reg := registry.New()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u.before != nil {
+			u.before(r)
+		}
 		u.mu.Lock()
 		u.reqs = append(u.reqs, r.Method+" "+r.URL.Path)
 		fail := u.fail != nil && u.fail(r)
@@ -460,10 +465,10 @@ func TestSplitJoinRoundTrip(t *testing.T) {
 		addTestImage(t, store, fmt.Sprintf("app%d:1", i))
 	}
 	// A second tag on one of them.
-	if err := updateIndex(store, func(ds []v1.Descriptor) []v1.Descriptor {
+	if err := updateIndex(store, func(ds []v1.Descriptor) ([]v1.Descriptor, error) {
 		d := ds[0]
 		d.Annotations = map[string]string{refAnnotationKey: "app0:latest"}
-		return append(ds, d)
+		return append(ds, d), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +564,7 @@ func TestConcurrentIndexUpdates(t *testing.T) {
 			sum := sha256.Sum256([]byte{byte(i)})
 			d := v1.Descriptor{Digest: v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])},
 				Annotations: map[string]string{refAnnotationKey: fmt.Sprintf("a:%d", i)}}
-			if err := updateIndex(store, func(ds []v1.Descriptor) []v1.Descriptor { return append(ds, d) }); err != nil {
+			if err := updateIndex(store, func(ds []v1.Descriptor) ([]v1.Descriptor, error) { return append(ds, d), nil }); err != nil {
 				t.Error(err)
 			}
 		})
@@ -681,6 +686,9 @@ func TestServeUploads(t *testing.T) {
 	loc = start()
 	resp, _ = do(t, "DELETE", loc, nil)
 	want("cancel", resp, 204)
+
+	resp, _ = do(t, "POST", url+"/v2/other/blobs/uploads/?digest=junk", data)
+	want("bad digest in a single request", resp, 400)
 
 	ghost := "sha256:" + strings.Repeat("b", 64)
 	m := fmt.Sprintf(`{"schemaVersion":2,"config":{"digest":%q,"size":%d},"layers":[{"digest":%q,"size":1}]}`, digest, len(data), ghost)
@@ -821,5 +829,122 @@ func TestRemoteZipNeedsFewRequests(t *testing.T) {
 	}
 	if n.Load() > 4 {
 		t.Errorf("%d requests for a %d byte zip", n.Load(), buf.Len())
+	}
+}
+
+// --- rmi against other writers ---------------------------------------------
+
+// A gc in another process deletes a layer after pack has fetched it and before
+// the image is in the index. Pack has to notice and fetch it again.
+func TestPackSurvivesConcurrentGC(t *testing.T) {
+	up := newUpstream(t)
+	img := must[v1.Image](t)(random.Image(256, 2))
+	up.push(t, "app:v1", img)
+	store := t.TempDir()
+	layers := must[[]v1.Layer](t)(img.Layers())
+	first := must[v1.Hash](t)(layers[0].Digest())
+	second := must[v1.Hash](t)(layers[1].Digest())
+
+	var freed atomic.Int32
+	up.before = func(r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, second.String()) && freed.Load() == 0 {
+			for range 200 { // until the first layer has landed
+				if _, err := os.Stat(blobPath(store, first.Hex)); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, n, err := gcOrphanedBlobs(store)
+			if err != nil {
+				t.Error(err)
+			}
+			freed.Add(int32(n))
+		}
+	}
+	if f := packRefs(t, store, up.host+"/app:v1"); len(f) > 0 {
+		t.Fatal(f)
+	}
+	if freed.Load() == 0 {
+		t.Fatal("gc removed nothing, so nothing was tested")
+	}
+	mustVerify(t, store)
+}
+
+func TestConcurrentMergesAndRmi(t *testing.T) {
+	base := newTestStore(t)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		inc := newTestStore(t)
+		addTestImage(t, inc, fmt.Sprintf("keep%d:1", i))
+		addTestImage(t, base, fmt.Sprintf("drop%d:1", i))
+		wg.Go(func() {
+			st := mergeStats{planned: map[string]bool{}}
+			if _, err := mergeStore(base, inc, nil, false, &st); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	for i := range 8 {
+		wg.Go(func() {
+			if _, err := removeImage(base, fmt.Sprintf("drop%d:1", i)); err != nil {
+				t.Error(err)
+			}
+			if _, _, err := gcOrphanedBlobs(base); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := len(storeRefs(t, base)); n != 8 {
+		t.Errorf("%d images, want 8", n)
+	}
+	mustVerify(t, base)
+}
+
+func TestPushedContentTypeIsNormalized(t *testing.T) {
+	store := newTestStore(t)
+	h := addTestImage(t, store, "app:v1")
+	raw := readFile(t, blobPath(store, h.Hex))
+	url := serveStore(t, store)
+	for _, ct := range []string{"application/vnd.docker.distribution.manifest.v2+json; charset=utf-8", "application/json", ""} {
+		if resp, body := do(t, "PUT", url+"/v2/app/manifests/v2", raw, "Content-Type", ct); resp.StatusCode != 201 {
+			t.Fatalf("%s %s", resp.Status, body)
+		}
+		for _, d := range must[ociIndexJSON](t)(readStoreIndex(store)).Manifests {
+			if !isManifestType(d.MediaType) || strings.Contains(string(d.MediaType), ";") {
+				t.Errorf("%q was stored as %q", ct, d.MediaType)
+			}
+		}
+	}
+}
+
+func TestSplitReadOnlyStore(t *testing.T) {
+	oldPerm := perm
+	t.Cleanup(func() { perm = oldPerm })
+	withHostileUmask(t)
+	store := newTestStore(t)
+	addTestImage(t, store, "a:1")
+	if err := os.Chmod(store, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(store, 0o755) })
+	out := filepath.Join(t.TempDir(), "out")
+	cmdSplit("dvd", store, out)
+	mustVerify(t, filepath.Join(out, "disc-001"))
+}
+
+func TestRmiDuplicateUntagged(t *testing.T) {
+	store := newTestStore(t)
+	h := addTestImage(t, store, "")
+	if err := updateIndex(store, func(ds []v1.Descriptor) ([]v1.Descriptor, error) {
+		return append(ds, ds[0]), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := removeImage(store, h.String()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(must[ociIndexJSON](t)(readStoreIndex(store)).Manifests); n != 0 {
+		t.Errorf("%d entries left", n)
 	}
 }
