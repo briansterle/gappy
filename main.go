@@ -218,6 +218,9 @@ func main() {
 		cmdVersion()
 		return
 	}
+	if jobs < 1 {
+		log.Fatal("-j must be at least 1")
+	}
 	args := flag.Args()
 	if len(args) < 1 {
 		cmdHelp(os.Stderr)

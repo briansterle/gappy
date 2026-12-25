@@ -25,6 +25,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
@@ -241,8 +242,7 @@ func TestHelmRepoHandler(t *testing.T) {
 
 // --- push-through registry -------------------------------------------------
 
-// newPushTestRegistry spins up an empty store served by storeWriter (with
-// persistence enabled) and returns the layout and the registry host:port.
+// newPushTestRegistry serves an empty store and returns the layout and the registry host:port.
 func newPushTestRegistry(t *testing.T) (layout.Path, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -254,14 +254,7 @@ func newPushTestRegistry(t *testing.T) (layout.Path, string) {
 		t.Fatal(err)
 	}
 
-	reg := registry.New(
-		registry.WithReferrersSupport(false),
-		registry.WithBlobHandler(&layoutBlobHandler{blobsDir: dir + "/blobs"}),
-	)
-	sw := &storeWriter{inner: reg, lyt: lyt}
-	sw.ready.Store(true)
-
-	srv := httptest.NewServer(sw)
+	srv := httptest.NewServer(newStoreRegistry(dir))
 	t.Cleanup(srv.Close)
 
 	return lyt, strings.TrimPrefix(srv.URL, "http://")
@@ -1207,14 +1200,15 @@ func addTestImage(t *testing.T, dir, ref string) v1.Hash {
 	if err := lyt.WriteImage(img); err != nil {
 		t.Fatal(err)
 	}
-	d, err := descriptorFor(img, ref)
+	d, err := partial.Descriptor(img)
 	if err != nil {
 		t.Fatal(err)
 	}
+	d.Annotations = map[string]string{refAnnotationKey: ref}
 	_ = lyt.RemoveDescriptors(func(e v1.Descriptor) bool {
 		return e.Annotations[refAnnotationKey] == ref
 	})
-	if err := lyt.AppendDescriptor(d); err != nil {
+	if err := lyt.AppendDescriptor(*d); err != nil {
 		t.Fatal(err)
 	}
 	return d.Digest

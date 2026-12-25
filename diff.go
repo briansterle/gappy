@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -298,13 +300,56 @@ func redactURL(u *url.URL) string {
 	return clean.String()
 }
 
-// baselineClient builds a client for baseline fetches. overall bounds the whole
-// exchange and so has to allow for the size of the body; responseHeaderTimeout
-// is what actually catches a dead or hanging server promptly.
-func baselineClient(overall time.Duration) *http.Client {
+// stallClient builds a client for transfers of any size. It gives up on a
+// server that doesn't answer, but sets no limit on the whole exchange, which
+// would cut off a large bundle on a slow link. Callers wrap the body in a
+// stallReader to catch one that dies halfway.
+func stallClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	return &http.Client{Transport: tr, Timeout: overall}
+	tr.ResponseHeaderTimeout = 2 * time.Minute
+	return &http.Client{Transport: tr}
+}
+
+// getWhole starts a GET of all of u. The body fails if it stalls.
+func getWhole(client *http.Client, u *url.URL, user, pass string) (io.ReadCloser, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := newBaselineRequest(http.MethodGet, u, user, pass)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp, err := client.Do(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("get %s: %w", redactURL(u), redactErr(err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("get %s: %s", redactURL(u), resp.Status)
+	}
+	sr := newStallReader(resp.Body, cancel)
+	return struct {
+		io.Reader
+		io.Closer
+	}{sr, closerFunc(func() error {
+		sr.stop()
+		cancel()
+		return resp.Body.Close()
+	})}, nil
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
+// redactErr drops the URL that net/http puts in its errors, because the query
+// can hold a token.
+func redactErr(err error) error {
+	if uerr := (*url.Error)(nil); errors.As(err, &uerr) {
+		return uerr.Err
+	}
+	return err
 }
 
 func newBaselineRequest(method string, u *url.URL, user, pass string) (*http.Request, error) {
@@ -332,29 +377,19 @@ func collectKeysFromURL(rawURL string) (map[string]bool, error) {
 func collectKeysFromRemoteTar(u *url.URL, user, pass string) (map[string]bool, error) {
 	label := redactURL(u)
 
-	// A tar is read start to finish, so the timeout has to cover the whole
-	// bundle rather than one small range.
-	req, err := newBaselineRequest(http.MethodGet, u, user, pass)
+	body, err := getWhole(stallClient(), u, user, pass)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := baselineClient(30 * time.Minute).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", label, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("get %s: %s", label, resp.Status)
-	}
+	defer body.Close()
 
 	log.Printf("streaming baseline %s (a tar has no index, so all of it is read)", label)
-	return collectFromTarStream(label, resp.Body, isGzipName(u.Path))
+	return collectFromTarStream(label, body, isGzipName(u.Path))
 }
 
 func collectKeysFromRemoteZip(u *url.URL, user, pass string) (map[string]bool, error) {
 	label := redactURL(u)
-	client := baselineClient(5 * time.Minute)
+	client := stallClient()
 
 	size, ranges, err := probeRemote(client, u, user, pass)
 	if err != nil {
@@ -378,7 +413,7 @@ func collectKeysFromRemoteZip(u *url.URL, user, pass string) (map[string]bool, e
 }
 
 func collectFromRangedZip(client *http.Client, u *url.URL, user, pass, label string, size int64) (map[string]bool, error) {
-	r := &httpReaderAt{client: client, url: u, user: user, pass: pass, size: size}
+	r := newBlockReader(&httpReaderAt{client: client, url: u, user: user, pass: pass, size: size}, size)
 
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
@@ -391,19 +426,11 @@ func collectFromRangedZip(client *http.Client, u *url.URL, user, pass, label str
 }
 
 func collectKeysFromDownloadedZip(client *http.Client, u *url.URL, user, pass, label string) (map[string]bool, error) {
-	req, err := newBaselineRequest(http.MethodGet, u, user, pass)
+	body, err := getWhole(client, u, user, pass)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", label, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("get %s: %s", label, resp.Status)
-	}
+	defer body.Close()
 
 	// archive/zip needs a ReaderAt, so this has to land somewhere seekable.
 	// A temp file rather than memory, because the whole point of the remote
@@ -415,7 +442,7 @@ func collectKeysFromDownloadedZip(client *http.Client, u *url.URL, user, pass, l
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	if _, err := copyBuffered(tmp, body); err != nil {
 		return nil, fmt.Errorf("download %s: %w", label, err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -459,7 +486,7 @@ func probeRemote(client *http.Client, u *url.URL, user, pass string) (size int64
 	req.Header.Set("Range", "bytes=0-0")
 	resp, err = client.Do(req)
 	if err != nil {
-		return 0, false, fmt.Errorf("get %s: %w", label, err)
+		return 0, false, fmt.Errorf("get %s: %w", label, redactErr(err))
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
 	resp.Body.Close()
@@ -489,6 +516,72 @@ func sizeFromContentRange(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// blockReader answers small reads from large cached blocks. archive/zip walks
+// the central directory 4 KB at a time, and over HTTP each of those reads
+// would be a round trip of its own.
+type blockReader struct {
+	r      io.ReaderAt
+	size   int64
+	blocks map[int64][]byte
+	order  []int64 // oldest first
+}
+
+const (
+	blockSize = 1 << 20
+	maxBlocks = 32
+)
+
+func newBlockReader(r io.ReaderAt, size int64) *blockReader {
+	return &blockReader{r: r, size: size, blocks: map[int64][]byte{}}
+}
+
+// block returns block n, reading it if need be.
+func (b *blockReader) block(n int64) ([]byte, error) {
+	if data, ok := b.blocks[n]; ok {
+		return data, nil
+	}
+	data := make([]byte, min(blockSize, b.size-n*blockSize))
+	err := retry(func() error {
+		got, err := b.r.ReadAt(data, n*blockSize)
+		if got == len(data) {
+			return nil
+		}
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(b.order) == maxBlocks {
+		delete(b.blocks, b.order[0])
+		b.order = b.order[1:]
+	}
+	b.blocks[n] = data
+	b.order = append(b.order, n)
+	return data, nil
+}
+
+func (b *blockReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	done := 0
+	for done < len(p) {
+		at := off + int64(done)
+		if at >= b.size {
+			return done, io.EOF
+		}
+		data, err := b.block(at / blockSize)
+		if err != nil {
+			return done, err
+		}
+		done += copy(p[done:], data[at%blockSize:])
+	}
+	return done, nil
 }
 
 // httpReaderAt adapts ranged GETs to the io.ReaderAt that archive/zip wants.
@@ -522,9 +615,12 @@ func (h *httpReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, end))
 
-	resp, err := h.client.Do(req)
+	// A range is small, so a limit on the whole request is safe here.
+	ctx, cancel := context.WithTimeout(context.Background(), stallTimeout)
+	defer cancel()
+	resp, err := h.client.Do(req.WithContext(ctx))
 	if err != nil {
-		return 0, err
+		return 0, redactErr(err)
 	}
 	defer resp.Body.Close()
 
@@ -532,10 +628,14 @@ func (h *httpReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		// The body is the whole archive from byte 0. Copying it into p would
 		// satisfy the read with the wrong bytes and leave archive/zip parsing
 		// the head of the file as though it were the central directory.
-		return 0, errRangeUnsupported
+		return 0, permanentError{errRangeUnsupported}
 	}
 	if resp.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("range %d-%d of %s: %s", off, end, redactURL(h.url), resp.Status)
+		err := fmt.Errorf("range %d-%d of %s: %s", off, end, redactURL(h.url), resp.Status)
+		if !retryableStatus(resp.StatusCode) {
+			return 0, permanentError{err}
+		}
+		return 0, err
 	}
 
 	n, err := io.ReadFull(resp.Body, p[:want])
@@ -638,9 +738,8 @@ func collectFromChartArchive(path string, keys map[string]bool) {
 // in some values.yaml would then mask a real image and silently drop it from
 // the delta, which is the one failure mode this command cannot have.
 func collectFromContent(data []byte, keys map[string]bool, allowPlainText bool) {
-	var imgManifest HaulerManifest
-	if err := yaml.Unmarshal(data, &imgManifest); err == nil && len(imgManifest.Spec.Images) > 0 {
-		for _, img := range imgManifest.Spec.Images {
+	if images, charts, ok, err := loadHauler(data); err == nil && ok {
+		for _, img := range images {
 			if img.Name != "" {
 				keys[img.Name] = true
 			}
@@ -648,12 +747,7 @@ func collectFromContent(data []byte, keys map[string]bool, allowPlainText bool) 
 				keys[img.Rewrite] = true
 			}
 		}
-		return
-	}
-
-	var chartManifest HaulerChartManifest
-	if err := yaml.Unmarshal(data, &chartManifest); err == nil && chartManifest.Kind == "Charts" && len(chartManifest.Spec.Charts) > 0 {
-		for _, c := range chartManifest.Spec.Charts {
+		for _, c := range charts {
 			for _, k := range chartKeys(c.RepoURL, c.Name, c.Version) {
 				keys[k] = true
 			}
@@ -665,19 +759,14 @@ func collectFromContent(data []byte, keys map[string]bool, allowPlainText bool) 
 		return
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxManifestLine)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
+	lines, err := manifestLines(data)
+	for _, line := range lines {
 		keys[line] = true
 		for _, k := range chartRefKeys(line) {
 			keys[k] = true
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	if err != nil {
 		// Truncating here would silently shrink the baseline and pad the delta
 		// with things already shipped, so say so rather than return short.
 		log.Printf("warning: baseline manifest truncated: %v", err)
@@ -690,12 +779,14 @@ func collectFromContent(data []byte, keys map[string]bool, allowPlainText bool) 
 // scan silently, and a long line is likelier a wrong file than a real ref.
 const maxManifestLine = 1 << 20
 
-// chartKeys renders the interchangeable spellings of one chart.
+// chartKeys renders the interchangeable spellings of one chart. A bare
+// name:version isn't one of them: the image nginx:1.25 in a baseline would
+// then hide a chart nginx 1.25 that was never shipped.
 func chartKeys(repoURL, name, version string) []string {
 	return []string{
 		fmt.Sprintf("%s-%s.tgz", name, version),
-		fmt.Sprintf("%s:%s", name, version),
-		fmt.Sprintf("%s/%s:%s", repoURL, name, version),
+		// As an OCI chart's ref is spelled in index.json.
+		fmt.Sprintf("%s/%s:%s", strings.TrimSuffix(strings.TrimPrefix(repoURL, "oci://"), "/"), name, version),
 	}
 }
 
@@ -752,65 +843,85 @@ func cmdDiff(baselinePath, currentPath, outPath string) {
 	}
 
 	if isYAMLName(currentPath) {
-		var imgManifest HaulerManifest
-		if err := yaml.Unmarshal(currentData, &imgManifest); err == nil && len(imgManifest.Spec.Images) > 0 {
-			diffHaulerImages(imgManifest, baselineKeys, currentPath, outPath)
-			return
+		out, total, kept, err := filterHauler(currentData, baselineKeys)
+		if err != nil {
+			log.Fatalf("%s: %v", currentPath, err)
 		}
-
-		var chartManifest HaulerChartManifest
-		if err := yaml.Unmarshal(currentData, &chartManifest); err == nil && chartManifest.Kind == "Charts" && len(chartManifest.Spec.Charts) > 0 {
-			diffHaulerCharts(chartManifest, baselineKeys, currentPath, outPath)
-			return
-		}
-
-		log.Fatalf("%s is not a Hauler image or chart manifest", currentPath)
+		writeDiffOutput(out, currentPath, outPath, total, kept)
+		return
 	}
 
 	diffTextManifest(currentData, baselineKeys, currentPath, outPath)
 }
 
-func diffHaulerImages(manifest HaulerManifest, baselineKeys map[string]bool, currentPath, outPath string) {
-	total := len(manifest.Spec.Images)
+// filterHauler drops covered images and charts from a Hauler manifest. It edits
+// the YAML tree, so everything else in the file comes through as it was: kind,
+// metadata, comments, and fields gappy doesn't know.
+func filterHauler(data []byte, baselineKeys map[string]bool) (out []byte, total, kept int, err error) {
+	if _, _, ok, err := loadHauler(data); err != nil {
+		return nil, 0, 0, err
+	} else if !ok {
+		return nil, 0, 0, errors.New("not a Hauler image or chart manifest")
+	}
 
-	remaining := make([]HaulerImage, 0, total)
-	for _, img := range manifest.Spec.Images {
-		if !coveredBy(baselineKeys, img.Name) {
-			remaining = append(remaining, img)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	for {
+		var doc yaml.Node
+		if err := dec.Decode(&doc); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, 0, 0, err
 		}
-	}
-
-	manifest.Spec.Images = remaining
-	outData, err := yaml.Marshal(manifest)
-	if err != nil {
-		log.Fatalf("failed to marshal diff YAML: %v", err)
-	}
-	writeDiffOutput(outData, currentPath, outPath, total, len(remaining))
-}
-
-func diffHaulerCharts(manifest HaulerChartManifest, baselineKeys map[string]bool, currentPath, outPath string) {
-	total := len(manifest.Spec.Charts)
-
-	remaining := make([]HaulerChart, 0, total)
-	for _, c := range manifest.Spec.Charts {
-		covered := false
-		for _, k := range chartKeys(c.RepoURL, c.Name, c.Version) {
-			if baselineKeys[k] {
-				covered = true
-				break
+		filter := func(list *yaml.Node, covered func(*yaml.Node) bool) {
+			if list == nil || list.Kind != yaml.SequenceNode {
+				return
+			}
+			total += len(list.Content)
+			list.Content = slices.DeleteFunc(list.Content, covered)
+			kept += len(list.Content)
+			if len(list.Content) == 0 {
+				list.Style = yaml.FlowStyle // []
 			}
 		}
-		if !covered {
-			remaining = append(remaining, c)
+		if len(doc.Content) > 0 {
+			root := doc.Content[0]
+			spec := yamlField(root, "spec")
+			filter(yamlField(spec, "images"), func(n *yaml.Node) bool {
+				var img HaulerImage
+				return n.Decode(&img) == nil && img.Name != "" && coveredBy(baselineKeys, img.Name)
+			})
+			if kind := yamlField(root, "kind"); kind != nil && kind.Value == "Charts" {
+				filter(yamlField(spec, "charts"), func(n *yaml.Node) bool {
+					var c HaulerChart
+					return n.Decode(&c) == nil && slices.ContainsFunc(chartKeys(c.RepoURL, c.Name, c.Version),
+						func(k string) bool { return baselineKeys[k] })
+				})
+			}
+		}
+		if err := enc.Encode(&doc); err != nil {
+			return nil, 0, 0, err
 		}
 	}
-
-	manifest.Spec.Charts = remaining
-	outData, err := yaml.Marshal(manifest)
-	if err != nil {
-		log.Fatalf("failed to marshal diff YAML: %v", err)
+	if err := enc.Close(); err != nil {
+		return nil, 0, 0, err
 	}
-	writeDiffOutput(outData, currentPath, outPath, total, len(remaining))
+	return buf.Bytes(), total, kept, nil
+}
+
+// yamlField returns the value of key in a mapping node, or nil.
+func yamlField(n *yaml.Node, key string) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return n.Content[i+1]
+		}
+	}
+	return nil
 }
 
 // diffTextManifest filters a found-images.txt or found-charts.txt, keeping
@@ -852,15 +963,9 @@ func writeDiffOutput(data []byte, currentPath, outPath string, total, deltaCount
 		return
 	}
 
-	tmp := outPath + ".tmp"
-	if err := os.WriteFile(tmp, data, perm.file); err != nil {
-		log.Fatalf("failed to write output %s: %v", tmp, err)
-	}
-	// os.WriteFile is subject to the umask; a manifest the next person can't
-	// read is the same trap fix-perms exists for.
-	perm.chmodFile(tmp)
-	if err := os.Rename(tmp, outPath); err != nil {
-		os.Remove(tmp)
-		log.Fatalf("failed to rename output to %s: %v", outPath, err)
+	// A manifest the next person can't read is the same trap fix-perms exists
+	// for, so this sets the mode past the umask too.
+	if err := writeStoreFile(outPath, data); err != nil {
+		log.Fatalf("failed to write output %s: %v", outPath, err)
 	}
 }

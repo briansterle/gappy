@@ -9,13 +9,13 @@ them in an air-gapped environment. A faster, lighter alternative to hauler.
 |---|---|---|---|---|
 | **Binary size** | ~10 MB | ~100 MB | ~150 MB+ | ~20–40 MB |
 | **Dependencies** | `go-containerregistry` only | Helm SDK, k8s client-go, ... | Custom runtime & CLI | Distribution tools |
-| **Parallel downloads** | Yes (`-j N`, default: CPU count - 1) | No (single-threaded) | Yes | Scripting required |
+| **Parallel downloads** | Yes, per layer (`-j N`, default: CPU count - 1) | No (single-threaded) | Yes | Scripting required |
 | **Unified server (OCI + Helm HTTP)** | Yes (single port `:5000`) | Separate listeners | Multi-port | None (client only) |
 | **Delta diff against baseline** | Yes (`gappy diff`) | No | Differential pkg | No |
 | **In-place store merge** | Yes (`gappy merge`) | No | No | No |
 | **Physical media split / join** | Yes (`gappy split` / `join`) | No | Manual | No |
 | **Push-through airgap registry** | Yes (`docker push`) | Limited | Cluster registry | None |
-| **Skip cached artifacts** | Yes (digest check) | Yes | Yes | Yes |
+| **Skip cached artifacts** | Yes (one `HEAD` per tag) | Yes | Yes | Yes |
 | **Hauler manifest support** | Yes (`kind: Images`, `kind: Charts`) | Yes | No | No |
 
 `-j 12` on a large manifest is typically 2-5x faster than hauler's sequential
@@ -60,7 +60,10 @@ gappy version                                              print version info
 gappy help                                                 print help (also -h, --help)
 ```
 
-`-j N` sets parallel workers (default: CPU count - 1, or 4 for `push`).
+`-j N` sets parallel workers (default: CPU count - 1, or 4 for `push`). `pack`
+makes up to 4 requests per worker. `verify`, `split`, `join`, and `merge` use one
+worker on a DVD or hard disk, where parallel reads are slower, unless you set
+`-j`.
 
 ## Workflow
 
@@ -82,7 +85,9 @@ gappy -j 12 pack hauler/hauler-image-manifest.yaml
 gappy -j 12 pack found-images.txt
 ```
 
-Images land in an OCI layout at `./store`.
+Images land in an OCI layout at `./store`. An image is only listed in the store
+once all of its layers are there. If any image fails, the rest still pack, and
+`pack` lists the failures and exits non-zero. `pack-charts` does the same.
 
 Hauler manifest format (`kind: Images`):
 
@@ -124,7 +129,7 @@ spec:
 ```
 
 `repoURL` is a Helm repo alias, resolved via `~/.config/helm/repositories.yaml`
-(the same file Helm itself uses). HTTP repos download as `.tgz`; OCI repos go
+(the same file Helm itself uses), or a full `https://` or `oci://` URL. HTTP repos download as `.tgz`; OCI repos go
 into the OCI layout.
 
 Image registries, Helm repos, and `gappy diff` baseline URLs share the same
@@ -153,8 +158,9 @@ One server on `:5000` handles everything:
 | `/{repoName}/index.yaml` | Helm HTTP | Chart index |
 | `/{repoName}/{chart}-{version}.tgz` | Helm HTTP | Chart package |
 
-Helm HTTP repos are auto-discovered from subdirectories of `./store/helm/` at
-startup. In the air gap:
+Helm HTTP repos are the subdirectories of `./store/helm/`. The server reads the
+store as it goes, so images and charts that `pack`, `merge`, or `rmi` change show
+up without a restart. In the air gap:
 
 ```bash
 helm repo add my-helm-repo http://localhost:5000/my-helm-repo
@@ -186,13 +192,18 @@ gappy split 4.7GB ./store ./discs  # custom size
 
 Presets: `dvd`, `dvd9`, `bd25`, `bd50`, `bd100`. Each `disc-NNN/` is a valid
 OCI layout on its own — `gappy serve disc-001/` works straight off a disc.
-Blobs are de-duplicated both within and across discs.
+Blobs are de-duplicated within each disc. Helm charts under `helm/` go along too.
+`split` refuses to start if an image is missing layers, or if the output
+directory still has `disc-NNN/` directories from an earlier split.
 
 Reassemble after transport:
 
 ```bash
 gappy join merged-store /mnt/disc-001 /mnt/disc-002 /mnt/disc-003
 ```
+
+With a single drive, run `join` once per disc into the same store. Every blob is
+checked against its digest as it is copied.
 
 ### 6. Merge an incremental store
 
@@ -387,9 +398,10 @@ permissions problem doesn't read as a bad transfer.
 
 ## Skip-if-cached
 
-`pack` and `pack-charts` check the store for an existing blob (by digest)
-before pulling, so re-running against an unchanged manifest only downloads
-what's new.
+`pack` and `pack-charts` ask the registry for each tag's digest and check that
+the store holds everything that digest needs, so re-running against an unchanged
+manifest only downloads what's new. Missing or truncated layers are fetched
+again. Images pinned by digest need no request at all.
 
 ## Version
 
