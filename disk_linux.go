@@ -18,7 +18,7 @@ func seeksSlowly(path string) bool {
 	}
 	dev := uint64(st.Dev)
 	major := (dev>>8)&0xfff | (dev>>32)&0xfffff000
-	minor := dev&0xff | (dev>>12)&0xfff00
+	minor := dev&0xff | (dev>>12)&0xffffff00
 	sys, err := filepath.EvalSymlinks(fmt.Sprintf("/sys/dev/block/%d:%d", major, minor))
 	if err != nil {
 		return false

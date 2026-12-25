@@ -359,6 +359,9 @@ func (s *storeRegistry) putManifest(w http.ResponseWriter, r *http.Request, repo
 	if !byDigest {
 		mt := manifestType(doc, r.Header.Get("Content-Type"))
 		if err := s.tag(repo, ref, v1.Descriptor{MediaType: mt, Size: size, Digest: digest}); err != nil {
+			if errors.Is(err, errBlobsGone) {
+				return &regError{http.StatusNotFound, "MANIFEST_BLOB_UNKNOWN", err.Error()} // push again
+			}
 			return fmt.Errorf("save %s:%s: %w", repo, ref, err)
 		}
 		log.Printf("persisted pushed %s:%s into store", repo, ref)
